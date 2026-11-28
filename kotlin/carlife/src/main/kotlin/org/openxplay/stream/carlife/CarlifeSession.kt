@@ -21,6 +21,9 @@ internal class CarlifeSession(
     private val diagnosticSink: (String) -> Unit,
     private val sourceFormat: () -> VideoFormat? = { null },
     private val mediaCounters: () -> String = { "" },
+    private val wakeAudio: () -> Unit = {},
+    private val microphoneCurrent: (MicRequest) -> Boolean = { true },
+    private val finishAudio: ((finish: () -> Unit, abort: () -> Unit) -> Unit)? = null,
 ) {
     val active = AtomicBoolean(true)
     private val channels = ConcurrentHashMap<Int, CarlifeConnection>()
@@ -61,9 +64,26 @@ internal class CarlifeSession(
     private var activeContacts: List<TouchContact> = emptyList()
     private var lastSummary = createdAt
     private var knownFormat: VideoFormat? = null
+    private var displaySize: Pair<Int, Int>? = null
+    @Volatile var audio: CarlifeAudio? = null
+        private set
+    val carriesAudio: Boolean get() = connected(3)
+    private data class Capture(val framer: CarlifeMicrophone, val startedAt: Long) {
+        @Volatile var sawPcm = false
+        var warned = false
+    }
+    @Volatile private var capture: Capture? = null
+    private var microphoneConnection: CarlifeConnection? = null
+    private var microphoneRequest: MicRequest? = null
+    private val audioConnections = mutableMapOf<Int, CarlifeConnection>()
     private data class Failure(val channel: Int, val id: Int?, val cause: String)
     private val rootFailure = AtomicReference<Failure?>()
     private val wireLogAt = mutableMapOf<Int, Long>()
+
+    private companion object {
+        val quietRxIds = setOf(131074, 425985, 425998, 360449)
+        val quietTxIds = setOf(131073, 131074) + CarlifeAudio.Lane.entries.map { it.dataId }
+    }
 
     private fun diagnostic(event: String) {
         diagnosticSink("session=${origin.clientId} phase=$phase elapsedMs=${(System.nanoTime() - createdAt) / 1_000_000} $event")
@@ -88,24 +108,36 @@ internal class CarlifeSession(
             for (channel in 1..7) channels[channel] = connection
         } else channels.put(connection.channel, connection)?.close()
         diagnostic("transport_opened peer=$peer channel=${connection.channel} transport=${if (connection.usb) "usb" else "tcp"}")
+        if (connection.usb || connection.channel in 3..5) {
+            if (connection.usb || connection.channel == 3 || connection.channel == 5) {
+                displaySize?.let { (w, h) -> publishCapabilities(w, h) }
+            }
+            wakeAudio()
+        }
     }
 
     fun owns(connection: CarlifeConnection): Boolean = channels[connection.channel] === connection
 
     fun ownsChannel(channel: Int): Boolean = channels[channel] != null
 
+    private fun connected(channel: Int): Boolean = channels[channel]?.active?.get() == true
+
     fun receive(wire: CarlifeMessage) {
         if (!active.get()) return
         val message = crypto.transform(wire, false)
         lastReceived.set(System.nanoTime())
         received.incrementAndGet()
-        if (message.id !in setOf(131074, 425985, 425998)) {
+        if (message.id !in quietRxIds) {
             val now = System.nanoTime()
             val previous = wireLogAt[message.id]
             if ((previous != null && now - previous >= 10_000_000_000L) || (previous == null && wireLogAt.size < 64)) {
                 wireLogAt[message.id] = now
                 diagnostic("rx channel=${message.channel} id=${message.id} bytes=${message.payload.size}")
             }
+        }
+        if (message.id == 360449 && message.channel == 5) {
+            receiveMicrophone(message.payload)
+            return
         }
         if (!version && message.id != 98305) return
         val payload by lazy { Proto.parse(message.payload) }
@@ -151,7 +183,7 @@ internal class CarlifeSession(
                     "CONNECT_TYPE" to if (channels[1]?.usb == true) 2 else 5)
                 val writer = ProtoWriter().number(1, flags.size.toLong())
                 for ((key, value) in flags) writer.data(2, ProtoWriter().text(1, key).number(2, value.toLong()).build())
-                send(1, 65617, writer.build())
+                if (send(1, 65617, writer.build())) establishAudio()
             }
             98386 -> {
                 if (payload.messages(2).any { it.text(1) == "CONTENT_ENCRYPTION" && it.number(2) == 1L } &&
@@ -196,8 +228,9 @@ internal class CarlifeSession(
                 encoderChannel = message.channel
                 diagnostic("video_negotiated requested=${requestedWidth}x$requestedHeight selected=${width}x$height fps=$fps codec=H264")
                 stage("video_negotiated")
+                displaySize = requestedWidth to requestedHeight
                 publishCapabilities(requestedWidth, requestedHeight)
-                encoderInfo()
+                if (encoderInfo()) establishAudio()
                 report(CarlifeState.AUTHENTICATED)
             }
             98313 -> {
@@ -228,12 +261,108 @@ internal class CarlifeSession(
                     host.control(touch)
                 }.onFailure { diagnostic("input_ignored id=${message.id} cause=invalid_touch") }
             }
-            425992 -> if (authenticated) runCatching { CarlifeInput.key(message.payload) }.getOrNull()?.let {
-                diagnostic("input_key code=${it.name}")
-                host.control(ControlEvent.Key(it, true, origin))
-                host.control(ControlEvent.Key(it, false, origin))
+            98344 -> {
+                val moduleStatus = runCatching { payload }.getOrNull()
+                val module = moduleStatus?.number(1)
+                val status = moduleStatus?.number(2)
+                diagnostic("headunit_module module=${module ?: "none"} status=${status ?: "none"}")
+                if (authenticated && module == 3L && status != null) {
+                    if (status == 0L) {
+                        if (carriesAudio && audio?.musicFocusLost() == true) {
+                            wakeAudio()
+                            forwardKey(KeyCode.PLAY_PAUSE)
+                        }
+                    } else audio?.musicResumed()
+                }
+            }
+            425992 -> if (authenticated) {
+                val code = runCatching { payload.number(1)?.toInt() }.getOrNull()
+                when (code) {
+                    31 -> if (audio?.musicResumed() != false) {
+                        wakeAudio()
+                        forwardKey(KeyCode.PLAY_PAUSE)
+                    }
+                    32 -> if (audio?.carriesMusic == true) forwardKey(KeyCode.PLAY_PAUSE)
+                    else -> CarlifeInput.key(code)?.let { key ->
+                        if (key == KeyCode.PLAY_PAUSE) audio?.musicResumed()
+                        forwardKey(key)
+                    }
+                }
             }
             // Empty keepalives and unknown extension messages are valid traffic, with no mandatory reply.
+        }
+    }
+
+    private fun forwardKey(key: KeyCode) {
+        diagnostic("input_key code=${key.name}")
+        host.control(ControlEvent.Key(key, true, origin))
+        host.control(ControlEvent.Key(key, false, origin))
+    }
+
+    private fun establishAudio() {
+        if (!active.get() || audio != null) return
+        audio = CarlifeAudio({ channel, id, bytes -> sendAudio(channel, id, bytes) }, diagnostic = ::diagnostic)
+        wakeAudio()
+    }
+
+    private fun sendAudio(channel: Int, id: Int, bytes: ByteArray = byteArrayOf(), closing: Boolean = false): Boolean =
+        runCatching {
+            val connection = if (channel in 3..5) audioConnections[channel] else channels[channel]
+            connection != null && sendOn(connection, channel, id, bytes, closing)
+        }.getOrElse {
+            diagnostic("audio_write_failed channel=$channel id=$id error=${it.javaClass.simpleName}")
+            false
+        }
+
+    /** A replacement socket needs a fresh lane init even when the source format has not changed. */
+    fun refreshAudioChannels() {
+        val audio = audio ?: return
+        for (lane in CarlifeAudio.Lane.entries) {
+            val wire = channels[lane.channel] ?: continue
+            val previous = audioConnections.put(lane.channel, wire)
+            if (previous != null && wire !== previous) audio.channelReplaced(lane)
+        }
+    }
+
+    /** Called by the audio worker. The protocol reader owns the published framer's conversion state. */
+    fun setMicrophone(request: MicRequest?) {
+        if (audio == null || !active.get()) return
+        val wire = channels[5]?.takeIf { it.active.get() }
+        if (wire !== microphoneConnection) {
+            microphoneConnection = wire
+            microphoneRequest = null
+            capture = null
+        }
+        if (request === microphoneRequest || wire == null) return
+        microphoneRequest = request
+        val previous = capture
+        if (request == null) {
+            capture = null
+            if (previous != null) microphoneControl(65571)
+        } else {
+            // Publish before starting capture so the first PCM can be handled as soon as it arrives.
+            val next = Capture(CarlifeMicrophone(request, origin), System.nanoTime())
+            capture = next
+            if (previous == null && !microphoneControl(65572)) capture = null
+        }
+    }
+
+    private fun microphoneControl(id: Int, closing: Boolean = false): Boolean {
+        val sent = sendAudio(1, id, closing = closing)
+        diagnostic("audio_mic_control id=$id outcome=${if (sent) "sent" else "failed"}")
+        return sent
+    }
+
+    private fun receiveMicrophone(pcm: ByteArray) {
+        val current = capture ?: return
+        if (!microphoneCurrent(current.framer.request) || pcm.isEmpty() || pcm.size % 2 != 0) return
+        if (!current.sawPcm) {
+            current.sawPcm = true
+            diagnostic("audio_mic_first_pcm stream=${current.framer.request.stream} " +
+                "afterStartMs=${(System.nanoTime() - current.startedAt) / 1_000_000} bytes=${pcm.size}")
+        }
+        current.framer.append(pcm) {
+            if (capture === current && active.get() && microphoneCurrent(current.framer.request)) host.control(it)
         }
     }
 
@@ -250,7 +379,8 @@ internal class CarlifeSession(
             listOf(DecoderSupport("avc1.64002a", true), DecoderSupport("avc1.42e01f", true)),
             mapOf(ScreenId.MAIN to DisplayInfo(displayWidth, displayHeight, 160, fps.toDouble(),
                 frameSize = Viewport(width, height))), touch = 10, keys = KeyCode.entries.toSet(),
-            audio = emptySet(), microphone = false, prefersH264 = true))
+            audio = if (carriesAudio) setOf(AudioCodec.PCM_S16LE) else emptySet(),
+            microphone = carriesAudio && connected(5), prefersH264 = true))
     }
 
     fun format(format: VideoFormat) {
@@ -271,10 +401,9 @@ internal class CarlifeSession(
         }
     }
 
-    private fun encoderInfo() {
+    private fun encoderInfo(): Boolean =
         send(encoderChannel, 65544, ProtoWriter().number(1, width.toLong()).number(2, height.toLong())
             .number(3, fps.toLong()).build())
-    }
 
     fun video(payload: ByteArray): Boolean {
         if (!active.get() || !authenticated || !streaming) return false
@@ -296,12 +425,18 @@ internal class CarlifeSession(
             if (sent.get() > 0) report(CarlifeState.STREAMING)
         }
         val now = System.nanoTime()
+        capture?.let {
+            if (!it.sawPcm && !it.warned && now - it.startedAt >= 2_000_000_000L) {
+                it.warned = true
+                diagnostic("audio_mic_silent stream=${it.framer.request.stream} msSinceStart=${(now - it.startedAt) / 1_000_000}")
+            }
+        }
         if (now - lastSummary >= 10_000_000_000L) {
             lastSummary = now
             diagnostic("summary rx=${received.get()} sent=${sent.get()} keyframeRequests=${keyframeRequests.get()} " +
                 "inputDown=${inputDown.get()} inputUp=${inputUp.get()} inputMove=${inputMove.get()} " +
                 "lastRxMs=${(now - lastReceived.get()) / 1_000_000} lastTxMs=${(now - lastSent.get()) / 1_000_000} " +
-                "encryption=${crypto.active} ${mediaCounters()}")
+                "encryption=${crypto.active} ${mediaCounters()} ${audio?.stats.orEmpty()}")
         }
     }
 
@@ -312,12 +447,16 @@ internal class CarlifeSession(
     }
 
     private fun send(channel: Int, id: Int, payload: ByteArray = byteArrayOf()): Boolean {
-        if (!active.get()) return false
         val connection = channels[channel] ?: return false
+        return sendOn(connection, channel, id, payload, closing = false)
+    }
+
+    private fun sendOn(connection: CarlifeConnection, channel: Int, id: Int, payload: ByteArray, closing: Boolean): Boolean {
+        if (!closing && !active.get()) return false
         val message = crypto.transform(CarlifeMessage(channel, id, payload), true)
         if (!connection.write(message)) return false
         lastSent.set(System.nanoTime())
-        if (id != 131073 && id != 131074) diagnostic("tx channel=$channel id=$id bytes=${message.payload.size}")
+        if (id !in quietTxIds) diagnostic("tx channel=$channel id=$id bytes=${message.payload.size}")
         return true
     }
 
@@ -348,12 +487,25 @@ internal class CarlifeSession(
             val endedCause = root?.cause ?: cause
             val rootChannel = root?.channel ?: 0
             val affected = channels.keys.sorted().joinToString(",")
-            diagnostic("session_closed cause=$endedCause originChannel=$rootChannel affected=$affected sent=${sent.get()} ${mediaCounters()}")
+            diagnostic("session_closed cause=$endedCause originChannel=$rootChannel affected=$affected sent=${sent.get()} " +
+                "${mediaCounters()} ${audio?.stats.orEmpty()}")
             channels.values.toSet().forEach {
                 diagnostic("transport_closed peer=$peer channel=${it.channel} transport=${if (it.usb) "usb" else "tcp"} cause=$endedCause originChannel=$rootChannel")
-                it.close()
             }
-            channels.clear()
+            fun closeTransports() {
+                channels.values.toSet().forEach { it.close() }
+                channels.clear()
+            }
+            if (audio != null && finishAudio != null) {
+                if (endedCause == "write_timeout") closeTransports()
+                finishAudio({
+                    try {
+                        if (capture != null && connected(5)) microphoneControl(65571, closing = true)
+                        capture = null
+                        audio?.close { channel, id, bytes -> sendAudio(channel, id, bytes, closing = true) }
+                    } finally { closeTransports() }
+                }, ::closeTransports)
+            } else closeTransports()
             releaseTouches()
             host.capabilities(OutputCapabilities(LatencyClass.INTERACTIVE, emptyList(), emptyMap(), 0,
                 emptySet(), emptySet(), false))
