@@ -14,7 +14,6 @@ import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
-import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.Semaphore
 import java.util.concurrent.ThreadFactory
@@ -42,7 +41,6 @@ public class CarlifeOutput(
         const val AUDIO_QUEUE_BYTES = 256 * 1024
     }
 
-    private data class PendingFrame(val frame: VideoFrame, val format: VideoFormat, val epoch: Long)
     private class AudioAnnouncement(val format: AudioFormat)
     private data class PendingAudio(
         val packet: AudioPacket,
@@ -61,7 +59,7 @@ public class CarlifeOutput(
     private class Run(val host: OutputHost, val executor: ScheduledThreadPoolExecutor, val watchdog: ScheduledThreadPoolExecutor) {
         val active = AtomicBoolean(true)
         val servers = mutableListOf<ServerSocket>()
-        val queue = ArrayBlockingQueue<PendingFrame>(3)
+        val queue = CarlifeFrameQueue()
         val epoch = AtomicLong()
         // The lock protects only the mailbox. All transport I/O happens after releasing it.
         val audioLock = ReentrantLock()
@@ -93,13 +91,11 @@ public class CarlifeOutput(
         }
         val readers = Semaphore(14)
         val receivedFrames = AtomicLong()
-        val droppedFrames = AtomicLong()
         val receivedKeyframes = AtomicLong()
         val keyRequestPending = AtomicBoolean()
         @Volatile var session: CarlifeSession? = null
         @Volatile var format: VideoFormat? = null
         @Volatile var inputSession: SessionId? = null
-        @Volatile var awaitingKeyframe = true
     }
 
     private val threads = ThreadFactory { work -> Thread(work, "carlife").apply { isDaemon = true } }
@@ -162,7 +158,7 @@ public class CarlifeOutput(
                 }
             }, { current.format },
             { "sourceFrames=${current.receivedFrames.get()} sourceKeyframes=${current.receivedKeyframes.get()} " +
-                "dropped=${current.droppedFrames.get()} queue=${current.queue.size} audioQueueDropped=${current.droppedAudio.get()}" },
+                "${current.queue.facts()} audioQueueDropped=${current.droppedAudio.get()}" },
             wakeAudio = { current.audioLock.withLock { current.signalAudio() } },
             microphoneCurrent = { current.microphone === it },
             finishAudio = { finish, abort -> finishAudio(current, finish, abort) })
@@ -383,23 +379,23 @@ public class CarlifeOutput(
         if (format.codec != VideoCodec.H264 || current.session?.streaming != true) return
         current.receivedFrames.incrementAndGet()
         if (frame.keyFrame) current.receivedKeyframes.incrementAndGet()
-        if (current.awaitingKeyframe && !frame.keyFrame) { current.droppedFrames.incrementAndGet(); return }
-        if (frame.keyFrame) current.awaitingKeyframe = false
-        if (!current.queue.offer(PendingFrame(frame, format, current.epoch.get()))) {
-            current.droppedFrames.addAndGet(current.queue.size.toLong() + if (frame.keyFrame) 0 else 1)
-            current.queue.clear()
-            current.awaitingKeyframe = true
-            if (frame.keyFrame) {
-                current.awaitingKeyframe = false
-                current.queue.offer(PendingFrame(frame, format, current.epoch.get()))
-            }
-            if (current.keyRequestPending.compareAndSet(false, true)) runCatching {
-                current.executor.execute {
-                    current.keyRequestPending.set(false)
-                    current.session?.requestKeyframe()
-                }
-            }
+        val offer = current.queue.offer(PendingFrame(frame, format, current.epoch.get()))
+        offer.overflow?.let {
+            current.session?.queueOverflow("limit=${it.limit.name.lowercase()} queueBytes=${it.bytes} queueSpanMs=${it.spanUs / 1_000}")
         }
+        when {
+            offer.recovery -> recoverKeyframe(current, if (offer.overflow == null) "awaiting_keyframe" else "queue_overflow")
+            frame.keyFrame -> current.session?.keyframeQueued()
+        }
+    }
+
+    private fun recoverKeyframe(current: Run, reason: String) {
+        if (current.keyRequestPending.compareAndSet(false, true)) runCatching {
+            current.executor.execute {
+                current.keyRequestPending.set(false)
+                safely(current) { current.session?.requestKeyframeRecovery(reason) }
+            }
+        }.onFailure { current.keyRequestPending.set(false) }
     }
 
     private fun media(current: Run) {
@@ -408,8 +404,9 @@ public class CarlifeOutput(
         var videoFormat: VideoFormat? = null
         var parameterSetsSent = false
         while (current.active.get()) {
-            val pending = try { current.queue.poll(250, TimeUnit.MILLISECONDS) } catch (_: InterruptedException) { null }
-                ?: continue
+            val pending = try { current.queue.poll(250) } catch (_: InterruptedException) { null }
+            current.session?.flushKeyframeRequest()
+            if (pending == null) continue
             val selected = current.session ?: continue
             if (selected !== previous) {
                 nextSend = 0; previous = selected; videoFormat = null; parameterSetsSent = false
@@ -448,23 +445,21 @@ public class CarlifeOutput(
                 }
                 try {
                     if (selected.video(bytes)) {
+                        if (pending.frame.keyFrame) selected.keyframeSent()
                         val now = System.nanoTime()
                         nextSend = if (nextSend == 0L) now + period else maxOf(nextSend + period, now)
                     }
                 } catch (_: Exception) { terminate(current, selected, "video_write_failed", 2) }
             } catch (_: Exception) {
-                current.awaitingKeyframe = true
-                current.queue.clear()
-                runCatching { current.executor.execute { safely(current) { selected.requestKeyframe() } } }
+                current.queue.reset()
+                recoverKeyframe(current, "frame_rejected")
             }
         }
     }
 
     private fun resetMedia(current: Run) {
         current.epoch.incrementAndGet()
-        current.droppedFrames.addAndGet(current.queue.size.toLong())
-        current.queue.clear()
-        current.awaitingKeyframe = true
+        current.queue.reset()
     }
 
     private fun failureCode(error: Throwable): String = when (error) {
@@ -600,7 +595,7 @@ public class CarlifeOutput(
         threads.newThread {
             synchronized(current.servers) { current.servers.forEach { runCatching { it.close() } }; current.servers.clear() }
             current.session?.close("output_closed")
-            current.queue.clear()
+            current.queue.reset()
             current.audioLock.withLock {
                 current.clearAudioPackets()
                 current.audioFormats = emptyMap()

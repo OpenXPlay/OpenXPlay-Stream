@@ -24,7 +24,15 @@ internal class CarlifeSession(
     private val wakeAudio: () -> Unit = {},
     private val microphoneCurrent: (MicRequest) -> Boolean = { true },
     private val finishAudio: ((finish: () -> Unit, abort: () -> Unit) -> Unit)? = null,
+    private val clock: () -> Long = System::nanoTime,
 ) {
+    private companion object {
+        val quietRxIds = setOf(131074, 425985, 425998, 360449)
+        val quietTxIds = setOf(131073, 131074) + CarlifeAudio.Lane.entries.map { it.dataId }
+        const val KEYFRAME_RECOVERY_INTERVAL_NS = 1_000_000_000L
+        const val KEYFRAME_REFRESH_INTERVAL_NS = 5_000_000_000L
+    }
+
     val active = AtomicBoolean(true)
     private val channels = ConcurrentHashMap<Int, CarlifeConnection>()
     private val crypto = CarlifeCrypto()
@@ -49,7 +57,14 @@ internal class CarlifeSession(
     internal val parameterSetsInEveryKeyframe: Boolean get() = receiver.parameterSetsInEveryKeyframe
     private var encoderChannel = 1
     private var encryptionRequested = false
-    private var lastKeyframeRequest = 0L
+    // Recovery requests are coalesced and the periodic refresh follows keyframes actually sent, so a
+    // queue overflow cannot feed a loop of keyframe requests and large IDR writes.
+    private val keyframeLock = Any()
+    private var lastKeyframeRequest: Long? = null
+    private var lastKeyframeSent: Long? = null
+    private var pendingKeyframeReason: String? = null
+    private val keyframeRequestsDeferred = AtomicLong()
+    private var queueOverflowLogged = false
     private val lastSent = AtomicLong(System.nanoTime())
     private val sent = AtomicLong()
     private val createdAt = System.nanoTime()
@@ -79,11 +94,6 @@ internal class CarlifeSession(
     private data class Failure(val channel: Int, val id: Int?, val cause: String)
     private val rootFailure = AtomicReference<Failure?>()
     private val wireLogAt = mutableMapOf<Int, Long>()
-
-    private companion object {
-        val quietRxIds = setOf(131074, 425985, 425998, 360449)
-        val quietTxIds = setOf(131073, 131074) + CarlifeAudio.Lane.entries.map { it.dataId }
-    }
 
     private fun diagnostic(event: String) {
         diagnosticSink("session=${origin.clientId} phase=$phase elapsedMs=${(System.nanoTime() - createdAt) / 1_000_000} $event")
@@ -237,7 +247,7 @@ internal class CarlifeSession(
                 protocolRequire(authenticated && width > 0, "unexpected_phase")
                 streaming = true
                 stage("video_requested")
-                requestKeyframe()
+                sendKeyframeRequest("peer_start")
             }
             98389 -> runCatching { Proto.parse(message.payload).text(1) }.getOrNull()
                 ?.let { diagnostic("peer_code code=$it") }
@@ -397,7 +407,7 @@ internal class CarlifeSession(
             streaming = false
             stage("video_reconfiguring")
             encoderInfo()
-            requestKeyframe()
+            sendKeyframeRequest("source_size_change")
         }
     }
 
@@ -421,7 +431,13 @@ internal class CarlifeSession(
             send(if (channels[2] != null) 2 else 1, 131074)
         }
         if (streaming) {
-            if (System.nanoTime() - lastKeyframeRequest >= 1_500_000_000L) requestKeyframe()
+            flushKeyframeRequest()
+            val time = clock()
+            val refresh = synchronized(keyframeLock) {
+                lastKeyframeSent.let { it == null || time - it >= KEYFRAME_REFRESH_INTERVAL_NS } &&
+                    lastKeyframeRequest.let { it == null || time - it >= KEYFRAME_REFRESH_INTERVAL_NS }
+            }
+            if (refresh) sendKeyframeRequest("periodic")
             if (sent.get() > 0) report(CarlifeState.STREAMING)
         }
         val now = System.nanoTime()
@@ -434,15 +450,53 @@ internal class CarlifeSession(
         if (now - lastSummary >= 10_000_000_000L) {
             lastSummary = now
             diagnostic("summary rx=${received.get()} sent=${sent.get()} keyframeRequests=${keyframeRequests.get()} " +
+                "keyframeRequestsDeferred=${keyframeRequestsDeferred.get()} " +
                 "inputDown=${inputDown.get()} inputUp=${inputUp.get()} inputMove=${inputMove.get()} " +
                 "lastRxMs=${(now - lastReceived.get()) / 1_000_000} lastTxMs=${(now - lastSent.get()) / 1_000_000} " +
                 "encryption=${crypto.active} ${mediaCounters()} ${audio?.stats.orEmpty()}")
         }
     }
 
-    fun requestKeyframe() {
-        lastKeyframeRequest = System.nanoTime()
-        keyframeRequests.incrementAndGet()
+    /** Asks the source for a keyframe at most once per second; later reasons wait for the pending one. */
+    fun requestKeyframeRecovery(reason: String) {
+        synchronized(keyframeLock) {
+            if (pendingKeyframeReason == null) pendingKeyframeReason = reason
+            else keyframeRequestsDeferred.incrementAndGet()
+        }
+        flushKeyframeRequest()
+    }
+
+    /** Sends a deferred recovery request once its interval has passed. Callable from any worker. */
+    fun flushKeyframeRequest() {
+        val reason = synchronized(keyframeLock) {
+            val time = clock()
+            val reason = pendingKeyframeReason ?: return
+            if (!streaming || lastKeyframeRequest.let { it != null && time - it < KEYFRAME_RECOVERY_INTERVAL_NS }) return
+            reason
+        }
+        sendKeyframeRequest(reason)
+    }
+
+    /** A queued keyframe makes any pending recovery request redundant. */
+    fun keyframeQueued() = synchronized(keyframeLock) { pendingKeyframeReason = null }
+
+    fun keyframeSent() = synchronized(keyframeLock) { lastKeyframeSent = clock() }
+
+    /** Logs the first overflow of this session; the summary carries the running count. */
+    fun queueOverflow(facts: String) {
+        val first = synchronized(keyframeLock) { !queueOverflowLogged.also { queueOverflowLogged = true } }
+        if (first) diagnostic("video_queue_overflow $facts action=reset_queue")
+    }
+
+    private fun sendKeyframeRequest(reason: String) {
+        val time = clock()
+        val sinceLast = synchronized(keyframeLock) {
+            val previous = lastKeyframeRequest
+            pendingKeyframeReason = null
+            lastKeyframeRequest = time
+            previous?.let { ((time - it) / 1_000_000).toString() } ?: "none"
+        }
+        if (keyframeRequests.incrementAndGet() <= 8) diagnostic("video_keyframe_request reason=$reason sinceLastMs=$sinceLast")
         host.control(ControlEvent.KeyFrameRequest(ScreenId.MAIN, origin))
     }
 

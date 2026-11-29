@@ -26,13 +26,13 @@ internal fun testFormat(): VideoFormat {
 }
 
 class CarlifeSessionTest {
-    private class Fixture(val source: VideoFormat? = null) {
+    private class Fixture(val source: VideoFormat? = null, clock: () -> Long = System::nanoTime) {
         val host = RecordingHost()
         val states = mutableListOf<CarlifeStatus>()
         val diagnostics = mutableListOf<String>()
         val outputs = (1..7).associateWith { ByteArrayOutputStream() }
         val session = CarlifeSession("test", CarlifeConfig(), CarlifeDeviceInfo(), host,
-            Origin("carlife", "test"), { states += it }, { diagnostics += it }, { source })
+            Origin("carlife", "test"), { states += it }, { diagnostics += it }, { source }, clock = clock)
         init { for (channel in 1..7) session.attach(CarlifeConnection(ByteArrayInputStream(byteArrayOf()),
             outputs.getValue(channel), Closeable {}, false, channel)) }
         fun receive(id: Int, bytes: ByteArray = byteArrayOf(), channel: Int = 1) = session.receive(CarlifeMessage(channel, id, bytes))
@@ -213,5 +213,43 @@ class CarlifeSessionTest {
         fixture.receive(98386, features(1))
         fixture.receive(98386, features(1))
         assertEquals(1, fixture.messages().count { it.id == 65642 })
+    }
+
+    @Test fun recoveryRequestsAreCoalescedAndPeriodicRefreshFollowsSentKeyframes() {
+        var now = 0L
+        val fixture = Fixture(clock = { now })
+        fun requests() = fixture.host.events.count { it is ControlEvent.KeyFrameRequest }
+        fixture.authenticate()
+        fixture.negotiate()
+        fixture.receive(98313)
+        assertEquals(1, requests())
+
+        now += 200_000_000
+        fixture.session.requestKeyframeRecovery("queue_overflow")
+        fixture.session.requestKeyframeRecovery("queue_overflow")
+        assertEquals(1, requests(), "recovery waits one second after the previous request")
+        now += 800_000_000
+        fixture.session.flushKeyframeRequest()
+        assertEquals(2, requests())
+        fixture.session.flushKeyframeRequest()
+        assertEquals(2, requests(), "one pending reason produces one request")
+
+        now += 1_500_000_000
+        fixture.session.requestKeyframeRecovery("awaiting_keyframe")
+        assertEquals(3, requests())
+        now += 200_000_000
+        fixture.session.requestKeyframeRecovery("awaiting_keyframe")
+        fixture.session.keyframeQueued()
+        now += 2_000_000_000
+        fixture.session.flushKeyframeRequest()
+        assertEquals(3, requests(), "a queued keyframe cancels pending recovery")
+
+        fixture.session.keyframeSent()
+        now += 4_000_000_000
+        fixture.session.tick()
+        assertEquals(3, requests(), "no periodic refresh within five seconds of a sent keyframe")
+        now += 1_000_000_000
+        fixture.session.tick()
+        assertEquals(4, requests())
     }
 }
