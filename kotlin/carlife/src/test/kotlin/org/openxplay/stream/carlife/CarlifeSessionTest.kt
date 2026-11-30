@@ -158,6 +158,37 @@ class CarlifeSessionTest {
         assertEquals(480L, info.number(2))
     }
 
+    @Test fun frameSizeFollowsTheHeadUnitRequestWhileEncoderInfoFollowsTheSource() {
+        val hex = "01 42 c0 28 ff e1 00 18 67 42 c0 28 d9 00 e4 0f 1e fc 04 40 00 00 03 00 40 00 00 0f 03 c6 0c 92 " +
+            "01 00 05 68 cb 83 cb 20"
+        val source = VideoFormat.create(ScreenId.MAIN, VideoCodec.H264,
+            hex.split(' ').map { it.toInt(16).toByte() }.toByteArray(), 30.0)
+        val fixture = Fixture(source)
+        fixture.authenticate()
+        fixture.negotiate(2322, 1038)
+
+        val display = fixture.host.caps.single().displays.getValue(ScreenId.MAIN)
+        assertEquals(2322, display.widthPx)
+        assertEquals(1038, display.heightPx)
+        assertEquals(Viewport(1920, 858), display.frameSize)
+        assertTrue(fixture.diagnostics.any { it.contains("sizeSource=existing_h264_source frameSize=1920x858") })
+
+        fixture.session.format(source)
+        val initial = Proto.parse(fixture.messages().single { it.id == 65544 }.payload)
+        assertEquals(908L, initial.number(1))
+        assertEquals(1920L, initial.number(2))
+
+        fixture.session.format(testFormat())
+        val updated = Proto.parse(fixture.messages().last { it.id == 65544 }.payload)
+        assertEquals(640L, updated.number(1))
+        assertEquals(480L, updated.number(2))
+
+        fixture.session.attach(CarlifeConnection(ByteArrayInputStream(byteArrayOf()),
+            ByteArrayOutputStream(), Closeable {}, false, 3))
+        assertEquals(display, fixture.host.caps.last().displays.getValue(ScreenId.MAIN))
+        assertEquals(2, fixture.host.caps.size)
+    }
+
     @Test fun changedActualFormatRequiresReceiverRestartBeforeMoreFrames() {
         val fixture = Fixture()
         fixture.authenticate()
