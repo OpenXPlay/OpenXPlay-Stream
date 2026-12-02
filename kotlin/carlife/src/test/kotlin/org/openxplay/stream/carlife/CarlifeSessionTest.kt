@@ -26,13 +26,13 @@ internal fun testFormat(): VideoFormat {
 }
 
 class CarlifeSessionTest {
-    private class Fixture(val source: VideoFormat? = null) {
+    private class Fixture(val source: VideoFormat? = null, clock: () -> Long = System::nanoTime) {
         val host = RecordingHost()
         val states = mutableListOf<CarlifeStatus>()
         val diagnostics = mutableListOf<String>()
         val outputs = (1..7).associateWith { ByteArrayOutputStream() }
         val session = CarlifeSession("test", CarlifeConfig(), CarlifeDeviceInfo(), host,
-            Origin("carlife", "test"), { states += it }, { diagnostics += it }, { source })
+            Origin("carlife", "test"), { states += it }, { diagnostics += it }, { source }, clock = clock)
         init { for (channel in 1..7) session.attach(CarlifeConnection(ByteArrayInputStream(byteArrayOf()),
             outputs.getValue(channel), Closeable {}, false, channel)) }
         fun receive(id: Int, bytes: ByteArray = byteArrayOf(), channel: Int = 1) = session.receive(CarlifeMessage(channel, id, bytes))
@@ -83,6 +83,55 @@ class CarlifeSessionTest {
             fixture.receive(98378, ProtoWriter().number(1, 0).build())
         }.code)
         assertFalse(fixture.session.authenticated)
+    }
+
+    /** CarLife 4.3 receivers send no challenge and wait for the sender's 65611 (Baidu guide §17.2). */
+    @Test fun receiverWithoutChallengeGetsAnUnaskedAuthResult() {
+        var now = 0L
+        val fixture = Fixture(clock = { now })
+        fixture.receive(98305, ProtoWriter().number(1, 4).number(2, 1).build())
+        fixture.receive(98343)
+        fixture.receive(98307)
+        now += 2_999_999_999L
+        fixture.session.tick()
+        assertFalse(fixture.messages().any { it.id == 65611 })
+        now += 1
+        fixture.session.tick()
+        val results = fixture.messages().filter { it.id == 65611 }
+        assertEquals(listOf(1L), results.map { Proto.parse(it.payload).number(1) })
+        assertTrue(fixture.diagnostics.any { it.contains("unsolicited_result=true") && it.contains("waitedMs=3000") })
+        now += 1_000_000_000L
+        fixture.session.tick()
+        assertEquals(1, fixture.messages().count { it.id == 65611 })
+        fixture.receive(98380)
+        assertTrue(fixture.session.authenticated)
+        assertEquals(listOf(65538, 65540, 65611, 65617), fixture.messages().map { it.id })
+    }
+
+    @Test fun lateChallengeAfterAnUnaskedAuthResultIsAnsweredAndEstablishesOnce() {
+        var now = 0L
+        val fixture = Fixture(clock = { now })
+        fixture.receive(98305, ProtoWriter().number(1, 4).build())
+        fixture.receive(98343)
+        now += 3_000_000_000L
+        fixture.session.tick()
+        fixture.receive(98376, ProtoWriter().text(1, "2.0;2026-11-02-10-20-30").build())
+        fixture.receive(98378, ProtoWriter().number(1, 1).build())
+        fixture.receive(98380)
+        fixture.receive(98380)
+        assertTrue(fixture.session.authenticated)
+        assertEquals(listOf(65538, 65540, 65611, 65609, 65611, 65617), fixture.messages().map { it.id })
+        assertEquals(1, fixture.diagnostics.count { it.contains("phase=established") && it.contains("phase_changed") })
+    }
+
+    @Test fun challengedReceiverGetsNoUnaskedAuthResult() {
+        var now = 0L
+        val fixture = Fixture(clock = { now })
+        fixture.authenticate()
+        now += 3_000_000_000L
+        fixture.session.tick()
+        assertEquals(1, fixture.messages().count { it.id == 65611 })
+        assertFalse(fixture.diagnostics.any { it.contains("unsolicited_result") })
     }
 
     @Test fun rejectedVersionReportsOnlyBoundedProtocolFields() {
@@ -158,6 +207,37 @@ class CarlifeSessionTest {
         assertEquals(480L, info.number(2))
     }
 
+    @Test fun frameSizeFollowsTheHeadUnitRequestWhileEncoderInfoFollowsTheSource() {
+        val hex = "01 42 c0 28 ff e1 00 18 67 42 c0 28 d9 00 e4 0f 1e fc 04 40 00 00 03 00 40 00 00 0f 03 c6 0c 92 " +
+            "01 00 05 68 cb 83 cb 20"
+        val source = VideoFormat.create(ScreenId.MAIN, VideoCodec.H264,
+            hex.split(' ').map { it.toInt(16).toByte() }.toByteArray(), 30.0)
+        val fixture = Fixture(source)
+        fixture.authenticate()
+        fixture.negotiate(2322, 1038)
+
+        val display = fixture.host.caps.single().displays.getValue(ScreenId.MAIN)
+        assertEquals(2322, display.widthPx)
+        assertEquals(1038, display.heightPx)
+        assertEquals(Viewport(1920, 858), display.frameSize)
+        assertTrue(fixture.diagnostics.any { it.contains("sizeSource=existing_h264_source frameSize=1920x858") })
+
+        fixture.session.format(source)
+        val initial = Proto.parse(fixture.messages().single { it.id == 65544 }.payload)
+        assertEquals(908L, initial.number(1))
+        assertEquals(1920L, initial.number(2))
+
+        fixture.session.format(testFormat())
+        val updated = Proto.parse(fixture.messages().last { it.id == 65544 }.payload)
+        assertEquals(640L, updated.number(1))
+        assertEquals(480L, updated.number(2))
+
+        fixture.session.attach(CarlifeConnection(ByteArrayInputStream(byteArrayOf()),
+            ByteArrayOutputStream(), Closeable {}, false, 3))
+        assertEquals(display, fixture.host.caps.last().displays.getValue(ScreenId.MAIN))
+        assertEquals(2, fixture.host.caps.size)
+    }
+
     @Test fun changedActualFormatRequiresReceiverRestartBeforeMoreFrames() {
         val fixture = Fixture()
         fixture.authenticate()
@@ -213,5 +293,43 @@ class CarlifeSessionTest {
         fixture.receive(98386, features(1))
         fixture.receive(98386, features(1))
         assertEquals(1, fixture.messages().count { it.id == 65642 })
+    }
+
+    @Test fun recoveryRequestsAreCoalescedAndPeriodicRefreshFollowsSentKeyframes() {
+        var now = 0L
+        val fixture = Fixture(clock = { now })
+        fun requests() = fixture.host.events.count { it is ControlEvent.KeyFrameRequest }
+        fixture.authenticate()
+        fixture.negotiate()
+        fixture.receive(98313)
+        assertEquals(1, requests())
+
+        now += 200_000_000
+        fixture.session.requestKeyframeRecovery("queue_overflow")
+        fixture.session.requestKeyframeRecovery("queue_overflow")
+        assertEquals(1, requests(), "recovery waits one second after the previous request")
+        now += 800_000_000
+        fixture.session.flushKeyframeRequest()
+        assertEquals(2, requests())
+        fixture.session.flushKeyframeRequest()
+        assertEquals(2, requests(), "one pending reason produces one request")
+
+        now += 1_500_000_000
+        fixture.session.requestKeyframeRecovery("awaiting_keyframe")
+        assertEquals(3, requests())
+        now += 200_000_000
+        fixture.session.requestKeyframeRecovery("awaiting_keyframe")
+        fixture.session.keyframeQueued()
+        now += 2_000_000_000
+        fixture.session.flushKeyframeRequest()
+        assertEquals(3, requests(), "a queued keyframe cancels pending recovery")
+
+        fixture.session.keyframeSent()
+        now += 4_000_000_000
+        fixture.session.tick()
+        assertEquals(3, requests(), "no periodic refresh within five seconds of a sent keyframe")
+        now += 1_000_000_000
+        fixture.session.tick()
+        assertEquals(4, requests())
     }
 }

@@ -64,7 +64,9 @@ internal object CarlifeInput {
     }
 
     // Android key values are the only mapping supplied by this transport. Unknown keys stay local.
-    fun key(payload: ByteArray): KeyCode? = when (Proto.parse(payload).number(1)?.toInt()) {
+    fun key(payload: ByteArray): KeyCode? = key(Proto.parse(payload).number(1)?.toInt())
+
+    fun key(code: Int?): KeyCode? = when (code) {
         3 -> KeyCode.HOME
         4 -> KeyCode.BACK
         19 -> KeyCode.KNOB_UP
@@ -73,9 +75,9 @@ internal object CarlifeInput {
         22 -> KeyCode.KNOB_RIGHT
         23, 66 -> KeyCode.SELECT
         79, 85 -> KeyCode.PLAY_PAUSE
-        87 -> KeyCode.NEXT
-        88 -> KeyCode.PREVIOUS
-        219, 231 -> KeyCode.VOICE
+        16, 87 -> KeyCode.NEXT
+        15, 88 -> KeyCode.PREVIOUS
+        33, 219, 231 -> KeyCode.VOICE
         else -> null
     }
 }

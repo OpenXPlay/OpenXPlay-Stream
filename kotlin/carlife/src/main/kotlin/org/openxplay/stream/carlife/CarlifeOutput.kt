@@ -14,13 +14,14 @@ import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
-import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.Semaphore
 import java.util.concurrent.ThreadFactory
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 import org.openxplay.stream.core.*
 import org.openxplay.stream.core.codec.AvcConfig
 import org.openxplay.stream.core.codec.Nal
@@ -35,21 +36,66 @@ public class CarlifeOutput(
     private val listener: CarlifeListener = CarlifeListener {},
     override val id: String = "carlife",
 ) : ProjectionOutput {
-    private data class PendingFrame(val frame: VideoFrame, val format: VideoFormat, val epoch: Long)
+    private companion object {
+        const val AUDIO_QUEUE_PACKETS = 32
+        const val AUDIO_QUEUE_BYTES = 256 * 1024
+    }
+
+    private class AudioAnnouncement(val format: AudioFormat)
+    private data class PendingAudio(
+        val packet: AudioPacket,
+        val formats: Map<Int, AudioAnnouncement>,
+        val owner: CarlifeSession,
+    )
+    private data class AudioWork(
+        val owner: CarlifeSession?,
+        val epoch: Long,
+        val formats: Map<Int, AudioAnnouncement>,
+        val microphone: MicRequest?,
+        val packet: PendingAudio?,
+        val cleanup: (() -> Unit)?,
+    )
+
     private class Run(val host: OutputHost, val executor: ScheduledThreadPoolExecutor, val watchdog: ScheduledThreadPoolExecutor) {
         val active = AtomicBoolean(true)
         val servers = mutableListOf<ServerSocket>()
-        val queue = ArrayBlockingQueue<PendingFrame>(3)
+        val queue = CarlifeFrameQueue()
         val epoch = AtomicLong()
+        // The lock protects only the mailbox. All transport I/O happens after releasing it.
+        val audioLock = ReentrantLock()
+        val audioWake = audioLock.newCondition()
+        val audioQueue = ArrayDeque<PendingAudio>(AUDIO_QUEUE_PACKETS)
+        var audioQueueBytes = 0
+        val droppedAudio = AtomicLong()
+        var audioChanged = false
+        var audioStopping = false
+        var audioFormats = emptyMap<Int, AudioAnnouncement>()
+        @Volatile var microphone: MicRequest? = null
+        var audioCleanup: (() -> Unit)? = null
+        @Volatile var audioEpoch = 0L
+
+        fun signalAudio() {
+            audioChanged = true
+            audioWake.signal()
+        }
+
+        fun pollAudio(): PendingAudio? = audioQueue.removeFirstOrNull()?.also {
+            audioQueueBytes -= it.packet.data.size
+        }
+
+        fun clearAudioPackets() = audioLock.withLock {
+            droppedAudio.addAndGet(audioQueue.size.toLong())
+            audioQueue.clear()
+            audioQueueBytes = 0
+            signalAudio()
+        }
         val readers = Semaphore(14)
         val receivedFrames = AtomicLong()
-        val droppedFrames = AtomicLong()
         val receivedKeyframes = AtomicLong()
         val keyRequestPending = AtomicBoolean()
         @Volatile var session: CarlifeSession? = null
         @Volatile var format: VideoFormat? = null
         @Volatile var inputSession: SessionId? = null
-        @Volatile var awaitingKeyframe = true
     }
 
     private val threads = ThreadFactory { work -> Thread(work, "carlife").apply { isDaemon = true } }
@@ -86,6 +132,7 @@ public class CarlifeOutput(
             }
         }
         threads.newThread { media(fresh) }.start()
+        threads.newThread { audio(fresh) }.apply { name = "carlife-audio" }.start()
     }
 
     private fun publish(current: Run, next: CarlifeStatus) {
@@ -105,10 +152,16 @@ public class CarlifeOutput(
         selected = CarlifeSession(peer, config, deviceInfo, fenced, Origin(id, "carlife-${System.nanoTime()}"),
             { if (live()) publish(current, it) }, {
                 // Terminal diagnostics survive close; host callbacks and a later lifecycle remain fenced.
-                if (current.session === selected && (run === current || run == null)) runCatching { listener.diagnostic(it) }
+                val terminalAudio = !selected.active.get() && it.contains(" audio_")
+                if ((current.session === selected || terminalAudio) && (run === current || run == null)) {
+                    runCatching { listener.diagnostic(it) }
+                }
             }, { current.format },
             { "sourceFrames=${current.receivedFrames.get()} sourceKeyframes=${current.receivedKeyframes.get()} " +
-                "dropped=${current.droppedFrames.get()} queue=${current.queue.size}" })
+                "${current.queue.facts()} audioQueueDropped=${current.droppedAudio.get()}" },
+            wakeAudio = { current.audioLock.withLock { current.signalAudio() } },
+            microphoneCurrent = { current.microphone === it },
+            finishAudio = { finish, abort -> finishAudio(current, finish, abort) })
         return selected
     }
 
@@ -162,6 +215,7 @@ public class CarlifeOutput(
                 val selected = if (existing == null || (channel == 1 && existing.ownsChannel(1))) {
                     existing?.close("control_replaced")
                     resetMedia(current)
+                    current.clearAudioPackets()
                     session(current, peer).also { current.session = it }
                 } else existing
                 selected.attach(connection)
@@ -182,6 +236,7 @@ public class CarlifeOutput(
             if (!current.active.get() || !attached.get()) { connection.close(); return@execute }
             current.session?.close("accessory_replaced")
             resetMedia(current)
+            current.clearAudioPackets()
             val selected = session(current, "usb").also { current.session = it }
             selected.attach(connection)
             threads.newThread { read(current, selected, connection) }.start()
@@ -232,6 +287,7 @@ public class CarlifeOutput(
                 owner.failure(connection.channel, null, reason, "none")
                 owner.close(reason)
                 current.session = null
+                current.clearAudioPackets()
                 resetMedia(current)
                 publish(current, CarlifeStatus(CarlifeState.LISTENING, reason = reason))
             }
@@ -245,6 +301,7 @@ public class CarlifeOutput(
             selected.failure(0, null, reason, error.javaClass.simpleName)
             selected.close(reason)
             current.session = null
+            current.clearAudioPackets()
             resetMedia(current)
             publish(current, CarlifeStatus(CarlifeState.LISTENING, reason = reason))
         }
@@ -258,6 +315,7 @@ public class CarlifeOutput(
         runCatching { current.executor.execute {
             if (current.session === selected) {
                 current.session = null
+                current.clearAudioPackets()
                 resetMedia(current)
                 publish(current, CarlifeStatus(CarlifeState.LISTENING, reason = reason))
             }
@@ -289,8 +347,19 @@ public class CarlifeOutput(
 
     override fun onSession(state: SessionState, config: SessionConfig) {
         val current = run ?: return
-        if (current.inputSession != state.id || state.phase == SessionPhase.ENDED) resetMedia(current)
-        current.inputSession = if (state.phase == SessionPhase.ENDED) null else state.id
+        current.audioLock.withLock {
+            if (current.inputSession != state.id || state.phase == SessionPhase.ENDED) {
+                // New source generations cannot inherit queued packets or active microphone requests.
+                if (current.inputSession != null || state.phase == SessionPhase.ENDED) {
+                    current.audioFormats = emptyMap()
+                    current.microphone = null
+                }
+                current.audioEpoch++
+                current.clearAudioPackets()
+                resetMedia(current)
+            }
+            current.inputSession = if (state.phase == SessionPhase.ENDED) null else state.id
+        }
     }
 
     override fun onVideoFormat(screen: ScreenId, format: VideoFormat?) {
@@ -310,23 +379,23 @@ public class CarlifeOutput(
         if (format.codec != VideoCodec.H264 || current.session?.streaming != true) return
         current.receivedFrames.incrementAndGet()
         if (frame.keyFrame) current.receivedKeyframes.incrementAndGet()
-        if (current.awaitingKeyframe && !frame.keyFrame) { current.droppedFrames.incrementAndGet(); return }
-        if (frame.keyFrame) current.awaitingKeyframe = false
-        if (!current.queue.offer(PendingFrame(frame, format, current.epoch.get()))) {
-            current.droppedFrames.addAndGet(current.queue.size.toLong() + if (frame.keyFrame) 0 else 1)
-            current.queue.clear()
-            current.awaitingKeyframe = true
-            if (frame.keyFrame) {
-                current.awaitingKeyframe = false
-                current.queue.offer(PendingFrame(frame, format, current.epoch.get()))
-            }
-            if (current.keyRequestPending.compareAndSet(false, true)) runCatching {
-                current.executor.execute {
-                    current.keyRequestPending.set(false)
-                    current.session?.requestKeyframe()
-                }
-            }
+        val offer = current.queue.offer(PendingFrame(frame, format, current.epoch.get()))
+        offer.overflow?.let {
+            current.session?.queueOverflow("limit=${it.limit.name.lowercase()} queueBytes=${it.bytes} queueSpanMs=${it.spanUs / 1_000}")
         }
+        when {
+            offer.recovery -> recoverKeyframe(current, if (offer.overflow == null) "awaiting_keyframe" else "queue_overflow")
+            frame.keyFrame -> current.session?.keyframeQueued()
+        }
+    }
+
+    private fun recoverKeyframe(current: Run, reason: String) {
+        if (current.keyRequestPending.compareAndSet(false, true)) runCatching {
+            current.executor.execute {
+                current.keyRequestPending.set(false)
+                safely(current) { current.session?.requestKeyframeRecovery(reason) }
+            }
+        }.onFailure { current.keyRequestPending.set(false) }
     }
 
     private fun media(current: Run) {
@@ -335,8 +404,9 @@ public class CarlifeOutput(
         var videoFormat: VideoFormat? = null
         var parameterSetsSent = false
         while (current.active.get()) {
-            val pending = try { current.queue.poll(250, TimeUnit.MILLISECONDS) } catch (_: InterruptedException) { null }
-                ?: continue
+            val pending = try { current.queue.poll(250) } catch (_: InterruptedException) { null }
+            current.session?.flushKeyframeRequest()
+            if (pending == null) continue
             val selected = current.session ?: continue
             if (selected !== previous) {
                 nextSend = 0; previous = selected; videoFormat = null; parameterSetsSent = false
@@ -375,23 +445,21 @@ public class CarlifeOutput(
                 }
                 try {
                     if (selected.video(bytes)) {
+                        if (pending.frame.keyFrame) selected.keyframeSent()
                         val now = System.nanoTime()
                         nextSend = if (nextSend == 0L) now + period else maxOf(nextSend + period, now)
                     }
                 } catch (_: Exception) { terminate(current, selected, "video_write_failed", 2) }
             } catch (_: Exception) {
-                current.awaitingKeyframe = true
-                current.queue.clear()
-                runCatching { current.executor.execute { safely(current) { selected.requestKeyframe() } } }
+                current.queue.reset()
+                recoverKeyframe(current, "frame_rejected")
             }
         }
     }
 
     private fun resetMedia(current: Run) {
         current.epoch.incrementAndGet()
-        current.droppedFrames.addAndGet(current.queue.size.toLong())
-        current.queue.clear()
-        current.awaitingKeyframe = true
+        current.queue.reset()
     }
 
     private fun failureCode(error: Throwable): String = when (error) {
@@ -402,9 +470,117 @@ public class CarlifeOutput(
         else -> "protocol_error"
     }
 
-    override fun onAudioFormat(stream: Int, format: AudioFormat?): Unit = Unit
-    override fun onAudioPacket(packet: AudioPacket): Unit = Unit
-    override fun onMicrophone(stream: Int, request: MicRequest?): Unit = Unit
+    override fun onAudioFormat(stream: Int, format: AudioFormat?) {
+        val current = run ?: return
+        if (format != null && format.stream != stream) return
+        current.audioLock.withLock {
+            current.audioFormats = if (format == null) current.audioFormats - stream
+                else current.audioFormats + (stream to AudioAnnouncement(format))
+            current.signalAudio()
+        }
+    }
+
+    override fun onAudioPacket(packet: AudioPacket) {
+        val current = run ?: return
+        current.audioLock.withLock {
+            if (!current.active.get() || packet.session != current.inputSession) return
+            val selected = current.session?.takeIf { it.active.get() && it.audio != null && it.carriesAudio } ?: return
+            if (packet.stream !in current.audioFormats) return
+            val size = packet.data.size
+            if (size > AUDIO_QUEUE_BYTES) {
+                current.droppedAudio.incrementAndGet()
+                return
+            }
+            while (current.audioQueue.size == AUDIO_QUEUE_PACKETS ||
+                current.audioQueueBytes + size > AUDIO_QUEUE_BYTES) {
+                current.pollAudio()
+                current.droppedAudio.incrementAndGet()
+            }
+            current.audioQueue.addLast(PendingAudio(packet, current.audioFormats, selected))
+            current.audioQueueBytes += size
+            current.signalAudio()
+        }
+    }
+
+    override fun onMicrophone(stream: Int, request: MicRequest?) {
+        val current = run ?: return
+        if (request != null && (request.stream != stream || !CarlifeMicrophone.accepts(request))) return
+        current.audioLock.withLock {
+            if (request == current.microphone || (request == null && current.microphone?.stream != stream)) return
+            current.microphone = request
+            current.signalAudio()
+        }
+    }
+
+    private fun audio(current: Run) {
+        var previous: CarlifeSession? = null
+        var epoch = -1L
+        var formats = emptyMap<Int, AudioAnnouncement>()
+        while (true) {
+            val work = current.audioLock.withLock {
+                if (!current.audioStopping && !current.audioChanged && current.audioQueue.isEmpty()) {
+                    current.audioWake.await(100, TimeUnit.MILLISECONDS)
+                }
+                val cleanup = current.audioCleanup
+                current.audioCleanup = null
+                if (current.audioStopping && cleanup == null) return
+                current.audioChanged = false
+                val owner = current.session
+                val packet = current.pollAudio()
+                // Keep each packet ahead of format ends or changes announced after it.
+                val formatsAtPacket = packet?.takeIf { it.owner === owner }?.formats
+                AudioWork(owner, current.audioEpoch, formatsAtPacket ?: current.audioFormats,
+                    current.microphone, packet, cleanup)
+            }
+            work.cleanup?.invoke()
+            val selected = work.owner ?: continue
+            if (selected !== current.session || !selected.active.get() || work.epoch != current.audioEpoch) continue
+            val audio = selected.audio ?: continue
+            if (selected !== previous || work.epoch != epoch) {
+                if (selected === previous) {
+                    selected.setMicrophone(null)
+                    audio.reset()
+                }
+                previous = selected
+                epoch = work.epoch
+                formats = emptyMap()
+            }
+            selected.refreshAudioChannels()
+            if (formats !== work.formats) {
+                for (stream in formats.keys - work.formats.keys) audio.format(stream, null)
+                for ((stream, announcement) in work.formats) {
+                    if (formats[stream] !== announcement) audio.format(stream, announcement.format)
+                }
+                formats = work.formats
+            }
+            selected.setMicrophone(work.microphone)
+            val pending = work.packet
+            if (pending != null && pending.owner === selected && selected.carriesAudio &&
+                current.audioEpoch == work.epoch && selected === current.session) {
+                audio.packet(pending.packet)
+            } else if (pending != null) current.droppedAudio.incrementAndGet()
+            audio.tick()
+        }
+    }
+
+    private fun finishAudio(current: Run, finish: () -> Unit, abort: () -> Unit) {
+        // The watchdog can close the transport even if a final write or a prior packet is stalled.
+        val deadline = runCatching { current.watchdog.schedule({ abort() }, 4, TimeUnit.SECONDS) }.getOrNull()
+        val queued = current.audioLock.withLock {
+            if (current.audioStopping || current.audioCleanup != null || deadline == null) false
+            else {
+                current.audioCleanup = {
+                    try { finish() } finally { deadline.cancel(false) }
+                }
+                current.signalAudio()
+                true
+            }
+        }
+        if (!queued) {
+            deadline?.cancel(false)
+            abort()
+        }
+    }
 
     override fun close() {
         val current = run ?: return
@@ -419,9 +595,16 @@ public class CarlifeOutput(
         threads.newThread {
             synchronized(current.servers) { current.servers.forEach { runCatching { it.close() } }; current.servers.clear() }
             current.session?.close("output_closed")
-            current.queue.clear()
+            current.queue.reset()
+            current.audioLock.withLock {
+                current.clearAudioPackets()
+                current.audioFormats = emptyMap()
+                current.microphone = null
+                current.audioStopping = true
+                current.signalAudio()
+            }
             current.executor.shutdownNow()
-            current.watchdog.shutdownNow()
+            current.watchdog.shutdown()
             if (run == null) runCatching { listener.onStatus(CarlifeStatus(CarlifeState.CLOSED)) }
         }.start()
     }
