@@ -85,6 +85,55 @@ class CarlifeSessionTest {
         assertFalse(fixture.session.authenticated)
     }
 
+    /** CarLife 4.3 receivers send no challenge and wait for the sender's 65611 (Baidu guide §17.2). */
+    @Test fun receiverWithoutChallengeGetsAnUnaskedAuthResult() {
+        var now = 0L
+        val fixture = Fixture(clock = { now })
+        fixture.receive(98305, ProtoWriter().number(1, 4).number(2, 1).build())
+        fixture.receive(98343)
+        fixture.receive(98307)
+        now += 2_999_999_999L
+        fixture.session.tick()
+        assertFalse(fixture.messages().any { it.id == 65611 })
+        now += 1
+        fixture.session.tick()
+        val results = fixture.messages().filter { it.id == 65611 }
+        assertEquals(listOf(1L), results.map { Proto.parse(it.payload).number(1) })
+        assertTrue(fixture.diagnostics.any { it.contains("unsolicited_result=true") && it.contains("waitedMs=3000") })
+        now += 1_000_000_000L
+        fixture.session.tick()
+        assertEquals(1, fixture.messages().count { it.id == 65611 })
+        fixture.receive(98380)
+        assertTrue(fixture.session.authenticated)
+        assertEquals(listOf(65538, 65540, 65611, 65617), fixture.messages().map { it.id })
+    }
+
+    @Test fun lateChallengeAfterAnUnaskedAuthResultIsAnsweredAndEstablishesOnce() {
+        var now = 0L
+        val fixture = Fixture(clock = { now })
+        fixture.receive(98305, ProtoWriter().number(1, 4).build())
+        fixture.receive(98343)
+        now += 3_000_000_000L
+        fixture.session.tick()
+        fixture.receive(98376, ProtoWriter().text(1, "2.0;2026-11-02-10-20-30").build())
+        fixture.receive(98378, ProtoWriter().number(1, 1).build())
+        fixture.receive(98380)
+        fixture.receive(98380)
+        assertTrue(fixture.session.authenticated)
+        assertEquals(listOf(65538, 65540, 65611, 65609, 65611, 65617), fixture.messages().map { it.id })
+        assertEquals(1, fixture.diagnostics.count { it.contains("phase=established") && it.contains("phase_changed") })
+    }
+
+    @Test fun challengedReceiverGetsNoUnaskedAuthResult() {
+        var now = 0L
+        val fixture = Fixture(clock = { now })
+        fixture.authenticate()
+        now += 3_000_000_000L
+        fixture.session.tick()
+        assertEquals(1, fixture.messages().count { it.id == 65611 })
+        assertFalse(fixture.diagnostics.any { it.contains("unsolicited_result") })
+    }
+
     @Test fun rejectedVersionReportsOnlyBoundedProtocolFields() {
         val fixture = Fixture()
         val unsupported = ProtoWriter().number(1, 2).number(2, 11).build()

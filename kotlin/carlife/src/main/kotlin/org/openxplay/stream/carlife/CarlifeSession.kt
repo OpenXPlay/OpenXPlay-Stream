@@ -31,6 +31,12 @@ internal class CarlifeSession(
         val quietTxIds = setOf(131073, 131074) + CarlifeAudio.Lane.entries.map { it.dataId }
         const val KEYFRAME_RECOVERY_INTERVAL_NS = 1_000_000_000L
         const val KEYFRAME_REFRESH_INTERVAL_NS = 5_000_000_000L
+        /**
+         * Newer receivers (CarLife 4.3) send no challenge and wait for the sender's 65611, the path where the
+         * sender checks the head unit after its statistics (Baidu integration guide §17.2). Older receivers
+         * challenge right after device info, so the result goes out unasked only after this wait.
+         */
+        const val UNSOLICITED_AUTH_RESULT_AFTER_NS = 3_000_000_000L
     }
 
     val active = AtomicBoolean(true)
@@ -42,6 +48,7 @@ internal class CarlifeSession(
     private var deviceSent = false
     private var authAnswered = false
     private var authAccepted = false
+    private var deviceSentAt: Long? = null
     @Volatile var authenticated = false
         private set
     @Volatile var streaming = false
@@ -187,6 +194,11 @@ internal class CarlifeSession(
             }
             98380 -> {
                 protocolRequire(authAccepted, "unexpected_phase")
+                // A late challenge after an unasked result is answered as usual, so its acknowledgement can repeat.
+                if (authenticated) {
+                    diagnostic("auth acknowledged repeated=true peerMajor=$peerMajor")
+                    return
+                }
                 authenticated = true
                 stage("established")
                 report(CarlifeState.AUTHENTICATED)
@@ -386,6 +398,7 @@ internal class CarlifeSession(
         send(1, 65540, ProtoWriter().text(1, "Android").text(4, info.brand).text(14, info.model)
             .text(20, info.sdk).text(24, "4.0.0").build())
         deviceSent = true
+        deviceSentAt = clock()
         stage("device_sent")
     }
 
@@ -438,6 +451,16 @@ internal class CarlifeSession(
         if (!version || !active.get()) return
         if (System.nanoTime() - lastSent.get() > 1_000_000_000L) {
             send(if (channels[2] != null) 2 else 1, 131074)
+        }
+        val sentAt = deviceSentAt
+        if (sentAt != null && receiver.challenges && !authenticated && !authAnswered && !authAccepted) {
+            val waited = clock() - sentAt
+            if (waited >= UNSOLICITED_AUTH_RESULT_AFTER_NS) {
+                authAccepted = true
+                diagnostic("auth unsolicited_result=true reason=no_challenge_after_device_info peerMajor=$peerMajor " +
+                    "waitedMs=${waited / 1_000_000}")
+                send(1, 65611, ProtoWriter().number(1, 1).build())
+            }
         }
         if (streaming) {
             flushKeyframeRequest()
