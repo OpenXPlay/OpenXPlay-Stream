@@ -7,7 +7,7 @@ The output side of an [OpenXPlay](https://github.com/OpenXPlay/OpenXPlay) relay.
 | Output | Head unit uses | Touch | Status |
 | --- | --- | --- | --- |
 | Web | Its browser: H.264 over a secure WebSocket, decoded with WebCodecs | Yes | In development |
-| Carlink | Its Carlink app, over Wi-Fi | Yes | Experimental |
+| MyLink | Built-in connectivity on some head units, over Wi-Fi | Yes | Experimental |
 | Cast | Screen-casting receivers (DLNA) | No | Planned |
 
 Every output talks only to the OXP-Stream model, either in process or over the Stream wire protocol. Inputs and outputs never depend on each other, so the same outputs serve every relay. The [OpenXPlay Relay](https://github.com/OpenXPlay/OpenXPlay-Relay) provides the CarPlay input.
@@ -18,8 +18,8 @@ The model and the outputs are implemented three times, one per runtime. Shared p
 
 | Directory | Language | Contents | Used by |
 | --- | --- | --- | --- |
-| [`kotlin/`](kotlin) | Kotlin/JVM (Gradle) | `core` (session model and hub), `wire` (wire codec), `web-server`, `clink` (Carlink output), `tools/` (replay, a development relay, a simulated head unit) | The Android relay app |
-| [`rust/`](rust) | Rust (Cargo) | `oxp-core`, `oxp-wire`, `oxp-web`, `oxp-clink`, `oxp-media`, `oxp-link-linux` (Carlink Wi-Fi link through BlueZ and NetworkManager), `oxp-bin` (the `oxp-relay` output process) | The Linux relay |
+| [`kotlin/`](kotlin) | Kotlin/JVM (Gradle) | `core` (session model and hub), `wire` (wire codec), `web-server`, `clink` (MyLink output), `tools/` (replay, a development relay, a simulated head unit) | The Android relay app |
+| [`rust/`](rust) | Rust (Cargo) | `oxp-core`, `oxp-wire`, `oxp-web`, `oxp-clink`, `oxp-media`, `oxp-link-linux` (MyLink Wi-Fi link through BlueZ and NetworkManager), `oxp-bin` (the `oxp-relay` output process) | The Linux relay |
 | [`web/`](web) | TypeScript (Vite) | `receiver/` (the page the head-unit browser opens), `protocol/`, `shared/`, `probe/` (a decoder capability probe) | Served by both relays |
 | [`spec/vectors/`](spec/vectors) | Data | Wire and web protocol test vectors | Tests in all three implementations |
 
@@ -56,3 +56,5 @@ to avoid the open-source obligations of AGPLv3, please contact us at:
 
 CarPlay is a trademark of Apple Inc. OpenXPlay is an independent project and is not affiliated with,
 endorsed or certified by Apple.
+
+MyLink and MyLife are OpenXPlay’s own connection methods. Some features happen to work with the built-in CarLink and CarLife connectivity features on certain head units. Compatibility is partial, and the experience falls well short of native support on Android phones. OpenXPlay is an independent project and has no affiliation with the companies or organizations behind these features. It has received no endorsement or certification from them. CarLink, CarLife, and related names belong to their respective owners.

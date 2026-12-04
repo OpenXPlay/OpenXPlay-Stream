@@ -4,5 +4,5 @@
 
 package org.openxplay.stream.clink
 
-/** ICCOA HEVC modes, enabled only for peers advertising support. Stored settings use these names. */
+/** Head-unit HEVC modes, enabled only for peers advertising support. Stored settings use these names. */
 public enum class ClinkHevcMode { STREAM_ONLY, OFF, SIGNAL }
