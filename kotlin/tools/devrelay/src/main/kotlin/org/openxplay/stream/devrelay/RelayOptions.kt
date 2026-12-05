@@ -42,9 +42,9 @@ data class RelayOptions(
         require(clinkHeadUnit == null || ipv4(clinkHeadUnit) && ipv4(clinkLocal!!)) { "Clink requires numeric IPv4 addresses" }
         require(clinkPin == null || clinkPin.isNotEmpty() && clinkPin.all { it in '0'..'9' }) { "Clink PIN must contain digits" }
         require(clinkPin == null || clinkHeadUnit != null) { "Clink PIN requires Clink addresses" }
-        require(carlifeHeadUnit == null || ipv4(carlifeHeadUnit)) { "CarLife requires a numeric head-unit IPv4 address" }
-        require(ipv4(carlifeBind)) { "CarLife requires a numeric bind IPv4 address" }
-        require(carlife || carlifeHeadUnit == null && carlifeBind == "0.0.0.0") { "CarLife addresses require --carlife" }
+        require(carlifeHeadUnit == null || ipv4(carlifeHeadUnit)) { "MyLife requires a numeric head-unit IPv4 address" }
+        require(ipv4(carlifeBind)) { "MyLife requires a numeric bind IPv4 address" }
+        require(carlife || carlifeHeadUnit == null && carlifeBind == "0.0.0.0") { "MyLife addresses require --carlife" }
     }
 
     companion object {
@@ -62,9 +62,9 @@ data class RelayOptions(
   --clink-head-unit <ipv4>   Enable Clink with the head unit's IPv4 address
   --clink-local <ipv4>       Local IPv4 address on the same network
   --clink-pin <digits>       Pairing PIN (preserves leading zeros)
-  --carlife                 Enable CarLife UDP discovery and TCP output (H.264 only)
+  --carlife                 Enable MyLife UDP discovery and TCP output (H.264 only)
   --carlife-head-unit <ipv4> Send discovery directly to this receiver
-  --carlife-bind <ipv4>      Bind CarLife listeners (default 0.0.0.0)
+  --carlife-bind <ipv4>      Bind MyLife listeners (default 0.0.0.0)
   --audio-media <aac>       AAC-LC 48 kHz stereo ADTS file
   --audio-voice <wav>       PCM S16LE mono/stereo WAV at 8–48 kHz
   --audio-voice-every <s>   Play one voice turn every s seconds
